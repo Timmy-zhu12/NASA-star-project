@@ -39,3 +39,7 @@ For Project Pluto Find_Orb orbit products, install the official Find_Orb package
 ```powershell
 python .\iasc_asteroid_finder.py --root .\datasets --output .\IASC_Auto_Results --prefix ZXT --orbit-backend auto --find-orb-dir "D:\path\to\find_orb64"
 ```
+
+## License
+
+This project is licensed under the Apache License 2.0. See `LICENSE`.
