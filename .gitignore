@@ -1,0 +1,20 @@
+# FITS datasets and generated outputs
+datasets/
+IASC_Auto_Results*/
+docx_render*/
+find_orb_test/
+
+# Local Project Pluto / Find_Orb tools and downloaded binaries
+tools/
+
+# Source PDFs and local notes/data
+*.pdf
+
+# Runtime noise
+__pycache__/
+*.py[cod]
+*.log
+
+# OS/editor files
+.DS_Store
+Thumbs.db
