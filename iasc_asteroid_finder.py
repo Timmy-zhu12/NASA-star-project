@@ -30,7 +30,7 @@ import shutil
 import ssl
 import subprocess
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
@@ -87,6 +87,47 @@ class Config:
     artifact_dilate_px: int = 6
     detector_gap_margin_px: int = 10
     line_artifact_sigma: float = 10.0
+    local_background: bool = True
+    background_tile_px: int = 128
+    local_noise_floor_ratio: float = 1.0
+    high_noise_ratio: float = 4.0
+    streak_mask: bool = True
+    streak_sigma: float = 7.5
+    streak_min_area_px: int = 16
+    streak_min_length_px: float = 24.0
+    streak_aspect_ratio: float = 5.5
+    streak_dilate_px: int = 3
+    min_positive_pixels: int = 4
+    max_core_fraction: float = 0.78
+    max_spike_sharpness: float = 14.0
+    radiation_spike_radius_px: float = 0.82
+    spacecraft_speed_px_hr: float = 300.0
+    spacecraft_span_px: float = 45.0
+    min_track_span_px: float = 2.5
+    min_median_radius_px: float = 0.9
+    min_median_positive_pixels: int = 8
+    size_score_weight: float = 4.0
+    positive_pixel_score_weight: float = 0.35
+    span_score_weight: float = 0.35
+    large_motion_span_px: float = 35.0
+    large_motion_min_speed_px_hr: float = 40.0
+    large_motion_max_fit_rms_px: float = 1.6
+    large_motion_min_snr: float = 7.0
+    large_motion_min_radius_px: float = 1.2
+    large_motion_min_positive_pixels: int = 15
+    large_motion_recovery: bool = True
+    large_motion_recovery_threshold: float = 7.0
+    large_motion_recovery_source_limit: int = 120
+    large_motion_recovery_link_radius_px: float = 6.0
+    large_motion_recovery_max_additions: int = 6
+    large_motion_recovery_merge_px: float = 14.0
+    large_motion_recovery_context_px: int = 16
+    large_motion_recovery_max_artifact_fraction: float = 0.35
+    direction_consensus: bool = True
+    direction_min_tracks: int = 5
+    direction_tolerance_deg: float = 35.0
+    direction_cluster_fraction: float = 0.60
+    direction_min_span_px: float = 4.0
     forced_measure_snr: float = 3.5
     residual_source_limit: int = 250
     threshold_step: float = 0.75
@@ -243,6 +284,10 @@ class Detection:
     mag_inst: float
     radius: float
     roundness: float
+    core_fraction: float = 0.0
+    positive_pixels: int = 0
+    sharpness: float = 0.0
+    local_noise_ratio: float = 1.0
     saturated: bool = False
     stationary: bool = False
 
@@ -262,7 +307,13 @@ class Tracklet:
     score: float = 0.0
     fit_rms_px: float = 99.0
     speed_px_hr: float = 0.0
+    mean_snr: float = 0.0
+    min_snr: float = 0.0
     mag_span: float = 99.0
+    track_span_px: float = 0.0
+    motion_angle_deg: float = 0.0
+    median_radius_px: float = 0.0
+    median_positive_pixels: float = 0.0
     reportable: bool = False
     known_name: Optional[str] = None
     notes: List[str] = field(default_factory=list)
@@ -416,6 +467,132 @@ def robust_stats(data: np.ndarray) -> Tuple[float, float]:
     if not math.isfinite(sigma) or sigma <= 0:
         sigma = 1.0
     return med, sigma
+
+
+def smooth_coarse_grid(values: np.ndarray) -> np.ndarray:
+    if values.shape[0] < 2 or values.shape[1] < 2:
+        return values
+    padded = np.pad(values, 1, mode="edge")
+    out = np.empty_like(values)
+    for y in range(values.shape[0]):
+        for x in range(values.shape[1]):
+            out[y, x] = float(np.median(padded[y : y + 3, x : x + 3]))
+    return out
+
+
+def local_background_model(data: np.ndarray, cfg: Config) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Return tile-wise background/noise maps for radiation-heavy residual frames."""
+    global_bg, global_sigma = robust_stats(data)
+    if not cfg.local_background:
+        shape = data.shape
+        return (
+            np.full(shape, global_bg, dtype=np.float32),
+            np.full(shape, global_sigma, dtype=np.float32),
+            global_bg,
+            global_sigma,
+        )
+
+    tile = max(32, int(cfg.background_tile_px))
+    h, w = data.shape
+    ny = int(math.ceil(h / tile))
+    nx = int(math.ceil(w / tile))
+    bg_grid = np.empty((ny, nx), dtype=np.float32)
+    sigma_grid = np.empty((ny, nx), dtype=np.float32)
+    for ty in range(ny):
+        y0 = ty * tile
+        y1 = min(h, y0 + tile)
+        for tx in range(nx):
+            x0 = tx * tile
+            x1 = min(w, x0 + tile)
+            local_bg, local_sigma = robust_stats(data[y0:y1, x0:x1])
+            bg_grid[ty, tx] = local_bg
+            sigma_grid[ty, tx] = max(local_sigma, global_sigma * cfg.local_noise_floor_ratio, 1e-6)
+
+    bg_grid = smooth_coarse_grid(bg_grid)
+    sigma_grid = smooth_coarse_grid(sigma_grid)
+    bg_grid = np.maximum(bg_grid, global_bg)
+    bg_map = np.repeat(np.repeat(bg_grid, tile, axis=0), tile, axis=1)[:h, :w]
+    sigma_map = np.repeat(np.repeat(sigma_grid, tile, axis=0), tile, axis=1)[:h, :w]
+    sigma_map = np.maximum(sigma_map, global_sigma * cfg.local_noise_floor_ratio).astype(np.float32, copy=False)
+    return bg_map.astype(np.float32, copy=False), sigma_map, global_bg, global_sigma
+
+
+def dilate_mask_box(mask: np.ndarray, radius: int) -> np.ndarray:
+    radius = max(0, int(radius))
+    if radius <= 0:
+        return mask.copy()
+    out = mask.copy()
+    for dy in range(-radius, radius + 1):
+        y_src0 = max(0, -dy)
+        y_src1 = min(mask.shape[0], mask.shape[0] - dy)
+        y_dst0 = max(0, dy)
+        y_dst1 = min(mask.shape[0], mask.shape[0] + dy)
+        for dx in range(-radius, radius + 1):
+            x_src0 = max(0, -dx)
+            x_src1 = min(mask.shape[1], mask.shape[1] - dx)
+            x_dst0 = max(0, dx)
+            x_dst1 = min(mask.shape[1], mask.shape[1] + dx)
+            out[y_dst0:y_dst1, x_dst0:x_dst1] |= mask[y_src0:y_src1, x_src0:x_src1]
+    return out
+
+
+def component_shape(coords: Sequence[Tuple[int, int]]) -> Tuple[float, float]:
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.shape[0] < 2:
+        return 0.0, 1.0
+    xs = arr[:, 1] - float(np.mean(arr[:, 1]))
+    ys = arr[:, 0] - float(np.mean(arr[:, 0]))
+    cov = np.array(
+        [
+            [float(np.mean(xs * xs)), float(np.mean(xs * ys))],
+            [float(np.mean(xs * ys)), float(np.mean(ys * ys))],
+        ],
+        dtype=float,
+    )
+    eigvals = np.linalg.eigvalsh(cov)
+    major = math.sqrt(max(float(eigvals[-1]), 0.0)) * 4.0
+    minor = math.sqrt(max(float(eigvals[0]), 1e-6)) * 4.0
+    return major, major / max(minor, 1e-6)
+
+
+def detect_streak_artifacts(z: np.ndarray, base_mask: np.ndarray, cfg: Config) -> np.ndarray:
+    """Find bright elongated components from satellites/spacecraft and mask them."""
+    if not cfg.streak_mask:
+        return np.zeros_like(base_mask, dtype=bool)
+    strong = (z > cfg.streak_sigma) & ~base_mask
+    if not np.any(strong):
+        return np.zeros_like(base_mask, dtype=bool)
+
+    h, w = strong.shape
+    visited = np.zeros_like(strong, dtype=bool)
+    streak = np.zeros_like(strong, dtype=bool)
+    seed_ys, seed_xs = np.nonzero(strong)
+    for sy, sx in zip(seed_ys, seed_xs):
+        if visited[sy, sx] or not strong[sy, sx]:
+            continue
+        stack = [(int(sy), int(sx))]
+        visited[sy, sx] = True
+        coords: List[Tuple[int, int]] = []
+        while stack:
+            y, x = stack.pop()
+            coords.append((y, x))
+            for yy in range(max(0, y - 1), min(h, y + 2)):
+                for xx in range(max(0, x - 1), min(w, x + 2)):
+                    if not visited[yy, xx] and strong[yy, xx]:
+                        visited[yy, xx] = True
+                        stack.append((yy, xx))
+
+        if len(coords) < cfg.streak_min_area_px:
+            continue
+        ys = [p[0] for p in coords]
+        xs = [p[1] for p in coords]
+        span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        major, aspect = component_shape(coords)
+        if max(span, major) >= cfg.streak_min_length_px and aspect >= cfg.streak_aspect_ratio:
+            for y, x in coords:
+                streak[y, x] = True
+
+    return dilate_mask_box(streak, cfg.streak_dilate_px)
 
 
 def discover_dataset_dirs(root: Path) -> List[Path]:
@@ -636,20 +813,24 @@ def build_artifact_mask(images: Sequence[FitsImage], aligned: Sequence[np.ndarra
     for aligned_image in aligned:
         residual = aligned_image - median_image
         rb, rs = robust_stats(residual)
-        z = (residual - rb) / rs
-        row_score = np.percentile(np.abs(z), 99, axis=1)
+        z_global = (residual - rb) / rs
+        row_score = np.percentile(np.abs(z_global), 99, axis=1)
         row_med = float(np.median(row_score))
         row_mad = 1.4826 * float(np.median(np.abs(row_score - row_med)))
         row_limit = row_med + cfg.line_artifact_sigma * max(row_mad, 0.1)
         for y in np.where(row_score > row_limit)[0]:
             mask[max(0, y - 4) : min(h, y + 5), :] = True
 
-        col_score = np.percentile(np.abs(z), 99, axis=0)
+        col_score = np.percentile(np.abs(z_global), 99, axis=0)
         col_med = float(np.median(col_score))
         col_mad = 1.4826 * float(np.median(np.abs(col_score - col_med)))
         col_limit = col_med + cfg.line_artifact_sigma * max(col_mad, 0.1)
         for x in np.where(col_score > col_limit)[0]:
             mask[:, max(0, x - 4) : min(w, x + 5)] = True
+
+        bg_map, sigma_map, _, _ = local_background_model(residual, cfg)
+        z_local = (residual - bg_map) / sigma_map
+        mask |= detect_streak_artifacts(z_local, mask, cfg)
 
     edge = 10
     mask[:edge, :] = True
@@ -675,7 +856,7 @@ def detect_residual_sources(
         next_id = 1
         for frame_index, aligned_image in enumerate(aligned):
             residual = aligned_image - median_image
-            bg, sigma = robust_stats(residual)
+            bg_map, sigma_map, bg, sigma = local_background_model(residual, cfg)
             z = (residual - bg) / sigma
             core = z[1:-1, 1:-1]
             mask = core > threshold
@@ -717,12 +898,16 @@ def detect_residual_sources(
                     yy_grid,
                     xx_grid,
                     artifact_mask,
+                    noise_sigma=float(sigma_map[int(y0), int(x0)]),
+                    global_sigma=sigma,
                 )
                 if measured is None:
                     continue
                 if measured.radius < cfg.min_radius_px or measured.radius > cfg.max_radius_px:
                     continue
                 if measured.roundness > cfg.max_roundness:
+                    continue
+                if not passes_detection_quality(measured, cfg):
                     continue
                 measured.snr = float(snr0)
                 detections.append(measured)
@@ -747,6 +932,8 @@ def measure_residual_at(
     yy_grid: np.ndarray,
     xx_grid: np.ndarray,
     artifact_mask: Optional[np.ndarray] = None,
+    noise_sigma: float = 1.0,
+    global_sigma: float = 1.0,
 ) -> Optional[Detection]:
     x = int(round(rx))
     y = int(round(ry))
@@ -770,6 +957,13 @@ def measure_residual_at(
     ra, dec = ref_wcs.pixel_to_world(cx, cy)
     native_x, native_y = images[frame_index].wcs.world_to_pixel(ra, dec)
     peak = float(residual[y, x])
+    core_flux = float(weights[3, 3])
+    neighbor_weights = weights.copy()
+    neighbor_weights[3, 3] = 0.0
+    positive_neighbors = neighbor_weights[neighbor_weights > max(noise_sigma * 0.35, 1e-6)]
+    positive_pixels = int(np.count_nonzero(weights > max(noise_sigma * 0.35, 1e-6)))
+    neighbor_level = float(np.median(positive_neighbors)) if positive_neighbors.size else 0.0
+    sharpness = core_flux / max(neighbor_level, 1e-6)
     mag_inst = -2.5 * math.log10(max(flux, 1e-6))
     return Detection(
         id=det_id,
@@ -786,9 +980,26 @@ def measure_residual_at(
         mag_inst=mag_inst,
         radius=radius,
         roundness=roundness,
+        core_fraction=core_flux / max(flux, 1e-6),
+        positive_pixels=positive_pixels,
+        sharpness=sharpness,
+        local_noise_ratio=float(noise_sigma / max(global_sigma, 1e-6)),
         saturated=False,
         stationary=False,
     )
+
+
+def passes_detection_quality(det: Detection, cfg: Config) -> bool:
+    if det.local_noise_ratio > cfg.high_noise_ratio:
+        return False
+    if det.positive_pixels < cfg.min_positive_pixels:
+        return False
+    compact = det.radius <= cfg.radiation_spike_radius_px
+    if compact and det.core_fraction >= cfg.max_core_fraction:
+        return False
+    if compact and det.sharpness >= cfg.max_spike_sharpness:
+        return False
+    return True
 
 
 def force_missing_measurements(
@@ -825,7 +1036,11 @@ def force_missing_measurements(
             pred_x = float(vx * dt_hours + x0)
             pred_y = float(vy * dt_hours + y0)
             residual = aligned[frame_index] - median_image
-            bg, sigma = robust_stats(residual)
+            bg_map, sigma_map, bg, sigma = local_background_model(residual, cfg)
+            px_i = int(round(pred_x))
+            py_i = int(round(pred_y))
+            if py_i < 0 or py_i >= residual.shape[0] or px_i < 0 or px_i >= residual.shape[1]:
+                continue
             det = measure_residual_at(
                 frame_index,
                 pred_x,
@@ -838,11 +1053,13 @@ def force_missing_measurements(
                 yy_grid,
                 xx_grid,
                 artifact_mask,
+                noise_sigma=float(sigma_map[py_i, px_i]),
+                global_sigma=sigma,
             )
             if det is None:
                 continue
             det.snr = det.peak / sigma if sigma > 0 else 0.0
-            if det.snr >= cfg.forced_measure_snr and det.roundness <= cfg.max_roundness:
+            if det.snr >= cfg.forced_measure_snr and det.roundness <= cfg.max_roundness and passes_detection_quality(det, cfg):
                 added.append(det)
                 next_id += 1
         if added:
@@ -852,7 +1069,13 @@ def force_missing_measurements(
             track.score = refit.score
             track.fit_rms_px = refit.fit_rms_px
             track.speed_px_hr = refit.speed_px_hr
+            track.mean_snr = refit.mean_snr
+            track.min_snr = refit.min_snr
             track.mag_span = refit.mag_span
+            track.track_span_px = refit.track_span_px
+            track.motion_angle_deg = refit.motion_angle_deg
+            track.median_radius_px = refit.median_radius_px
+            track.median_positive_pixels = refit.median_positive_pixels
             track.reportable = refit.reportable
             track.notes = refit.notes
 
@@ -872,15 +1095,28 @@ def fit_track(detections: Sequence[Detection], times: Sequence[dt.datetime], cfg
         residuals = np.hypot(xs - pred_x, ys - pred_y)
         fit_rms = float(np.sqrt(np.mean(residuals * residuals)))
         speed = float(math.hypot(vx, vy))
+        track_span = float(math.hypot(float(xs[-1] - xs[0]), float(ys[-1] - ys[0])))
+        motion_angle = (math.degrees(math.atan2(float(ys[-1] - ys[0]), float(xs[-1] - xs[0]))) + 360.0) % 360.0
     else:
         fit_rms = 99.0
         speed = 0.0
+        track_span = 0.0
+        motion_angle = 0.0
 
     mags = np.array([d.mag_inst for d in ordered], dtype=float)
     mag_span = float(np.max(mags) - np.min(mags)) if mags.size else 99.0
     mean_snr = float(np.mean([d.snr for d in ordered]))
     min_snr = float(np.min([d.snr for d in ordered]))
     max_roundness = float(np.max([d.roundness for d in ordered]))
+    median_radius = float(np.median([d.radius for d in ordered]))
+    median_positive_pixels = float(np.median([d.positive_pixels for d in ordered]))
+    median_noise_ratio = float(np.median([d.local_noise_ratio for d in ordered]))
+    compact_spikes = sum(
+        1
+        for d in ordered
+        if d.radius <= cfg.radiation_spike_radius_px
+        and (d.core_fraction >= cfg.max_core_fraction * 0.9 or d.sharpness >= cfg.max_spike_sharpness * 0.75)
+    )
     score = (
         25.0 * len(ordered)
         + 2.0 * mean_snr
@@ -888,6 +1124,10 @@ def fit_track(detections: Sequence[Detection], times: Sequence[dt.datetime], cfg
         - 10.0 * fit_rms
         - 4.0 * max(0.0, mag_span - 0.4)
         - 0.01 * speed
+        - 8.0 * max(0.0, median_noise_ratio - 1.5)
+        + cfg.size_score_weight * max(0.0, median_radius - 1.0)
+        + cfg.positive_pixel_score_weight * max(0.0, median_positive_pixels - cfg.min_median_positive_pixels)
+        + cfg.span_score_weight * min(track_span, 30.0)
     )
 
     notes: List[str] = []
@@ -899,10 +1139,22 @@ def fit_track(detections: Sequence[Detection], times: Sequence[dt.datetime], cfg
         notes.append("too_slow")
     if speed > cfg.max_speed_px_hr:
         notes.append("too_fast")
+    if track_span < cfg.min_track_span_px:
+        notes.append("motion_span_too_small")
+    if median_radius < cfg.min_median_radius_px or median_positive_pixels < cfg.min_median_positive_pixels:
+        notes.append("too_compact_for_reliable_psf")
     if mag_span > cfg.max_mag_span:
         notes.append("magnitude_unstable")
     if max_roundness > cfg.max_roundness:
         notes.append("elongated_or_artifact")
+    if compact_spikes >= max(2, len(ordered) - 1):
+        notes.append("radiation_spike_like")
+    if median_noise_ratio > cfg.high_noise_ratio * 0.75:
+        notes.append("background_radiation_hotspot")
+    if speed >= cfg.spacecraft_speed_px_hr and track_span >= cfg.spacecraft_span_px and max_roundness > cfg.max_roundness * 0.6:
+        notes.append("spacecraft_or_satellite_fast_mover")
+    if track_span >= cfg.spacecraft_span_px and max_roundness > cfg.max_roundness * 0.75 and speed > cfg.spacecraft_speed_px_hr * 0.5:
+        notes.append("spacecraft_or_satellite_streak")
     if any(d.saturated for d in ordered):
         notes.append("saturated")
     if any(d.stationary for d in ordered):
@@ -914,7 +1166,13 @@ def fit_track(detections: Sequence[Detection], times: Sequence[dt.datetime], cfg
         score=score,
         fit_rms_px=fit_rms,
         speed_px_hr=speed,
+        mean_snr=mean_snr,
+        min_snr=min_snr,
         mag_span=mag_span,
+        track_span_px=track_span,
+        motion_angle_deg=motion_angle,
+        median_radius_px=median_radius,
+        median_positive_pixels=median_positive_pixels,
         reportable=reportable,
         notes=notes,
     )
@@ -929,6 +1187,7 @@ def link_tracklets(detections_by_frame: List[List[Detection]], times: Sequence[d
             and not d.saturated
             and cfg.min_radius_px <= d.radius <= cfg.max_radius_px
             and d.roundness <= cfg.max_roundness
+            and passes_detection_quality(d, cfg)
         ]
         for dets in detections_by_frame
     ]
@@ -976,6 +1235,235 @@ def link_tracklets(detections_by_frame: List[List[Detection]], times: Sequence[d
         accepted.append(track)
         used_ids.update(ids)
     return accepted
+
+
+def angle_delta_deg(a: float, b: float) -> float:
+    return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
+def circular_mean_deg(angles: Sequence[float], weights: Sequence[float]) -> float:
+    sx = 0.0
+    sy = 0.0
+    for angle, weight in zip(angles, weights):
+        rad = math.radians(angle)
+        sx += math.cos(rad) * weight
+        sy += math.sin(rad) * weight
+    return (math.degrees(math.atan2(sy, sx)) + 360.0) % 360.0
+
+
+def is_reliable_large_motion_track(track: Tracklet, cfg: Config) -> bool:
+    """Keep bright, well-supported fast movers from being mistaken for noise."""
+    if len(track.detections) < cfg.min_observations:
+        return False
+    if track.track_span_px < cfg.large_motion_span_px:
+        return False
+    if track.speed_px_hr < cfg.large_motion_min_speed_px_hr:
+        return False
+    if track.fit_rms_px > cfg.large_motion_max_fit_rms_px:
+        return False
+    if track.min_snr < cfg.large_motion_min_snr:
+        return False
+    if track.median_radius_px < cfg.large_motion_min_radius_px:
+        return False
+    if track.median_positive_pixels < cfg.large_motion_min_positive_pixels:
+        return False
+    if track.mag_span > cfg.max_mag_span:
+        return False
+    blocked_notes = {
+        "too_few_points",
+        "not_straight",
+        "too_slow",
+        "too_fast",
+        "motion_span_too_small",
+        "too_compact_for_reliable_psf",
+        "magnitude_unstable",
+        "elongated_or_artifact",
+        "radiation_spike_like",
+        "background_radiation_hotspot",
+        "spacecraft_or_satellite_fast_mover",
+        "spacecraft_or_satellite_streak",
+        "saturated",
+        "stationary_match",
+    }
+    return not any(note in blocked_notes for note in track.notes)
+
+
+def is_large_motion_seed_detection(det: Detection, cfg: Config, threshold: float) -> bool:
+    if det.snr < threshold:
+        return False
+    if det.radius < cfg.large_motion_min_radius_px:
+        return False
+    if det.positive_pixels < cfg.large_motion_min_positive_pixels:
+        return False
+    if det.local_noise_ratio > cfg.high_noise_ratio:
+        return False
+    compact = det.radius <= cfg.radiation_spike_radius_px
+    if compact and (det.core_fraction >= cfg.max_core_fraction or det.sharpness >= cfg.max_spike_sharpness):
+        return False
+    return True
+
+
+def local_mask_fraction(mask: np.ndarray, x: float, y: float, radius: int) -> float:
+    cx = int(round(x))
+    cy = int(round(y))
+    r = max(0, int(radius))
+    y0 = max(0, cy - r)
+    y1 = min(mask.shape[0], cy + r + 1)
+    x0 = max(0, cx - r)
+    x1 = min(mask.shape[1], cx + r + 1)
+    if y0 >= y1 or x0 >= x1:
+        return 1.0
+    return float(mask[y0:y1, x0:x1].mean())
+
+
+def recovery_tracks_conflict(a: Tracklet, b: Tracklet, cfg: Config) -> bool:
+    common_frames = sorted(set(a.frames) & set(b.frames))
+    if len(common_frames) < 2:
+        return False
+    distances: List[float] = []
+    for frame in common_frames:
+        da = next(d for d in a.detections if d.frame == frame)
+        db = next(d for d in b.detections if d.frame == frame)
+        distances.append(math.hypot(da.rx - db.rx, da.ry - db.ry))
+    mean_distance = sum(distances) / len(distances)
+    if mean_distance <= cfg.large_motion_recovery_merge_px:
+        return True
+    if max(distances[0], distances[-1]) <= cfg.large_motion_recovery_merge_px * 1.5:
+        return angle_delta_deg(a.motion_angle_deg, b.motion_angle_deg) <= 20.0
+    return False
+
+
+def recover_large_motion_tracklets(
+    images: Sequence[FitsImage],
+    aligned: Sequence[np.ndarray],
+    median_image: np.ndarray,
+    artifact_mask: np.ndarray,
+    existing: Sequence[Tracklet],
+    cfg: Config,
+) -> Tuple[List[Tracklet], Optional[float], List[int], List[int]]:
+    """Run a stricter low-threshold pass for large, fast, well-supported movers."""
+    if not cfg.large_motion_recovery:
+        return [], None, [], []
+    if cfg.large_motion_recovery_threshold >= cfg.source_threshold:
+        return [], None, [], []
+
+    recovery_cfg = replace(
+        cfg,
+        source_threshold=cfg.large_motion_recovery_threshold,
+        residual_source_limit=cfg.large_motion_recovery_source_limit,
+        link_radius_px=max(cfg.link_radius_px, cfg.large_motion_recovery_link_radius_px),
+        max_sources_per_frame=min(cfg.max_sources_per_frame, cfg.large_motion_recovery_source_limit * 4),
+    )
+    detections_by_frame, effective_threshold = detect_residual_sources(
+        images,
+        aligned,
+        median_image,
+        artifact_mask,
+        recovery_cfg,
+    )
+
+    id_offset = 2_000_000
+    raw_counts: List[int] = []
+    filtered_counts: List[int] = []
+    seed_frames: List[List[Detection]] = []
+    for detections in detections_by_frame:
+        raw_counts.append(len(detections))
+        seeds: List[Detection] = []
+        for det in detections:
+            det.id += id_offset
+            if not is_large_motion_seed_detection(det, cfg, effective_threshold):
+                continue
+            artifact_fraction = local_mask_fraction(
+                artifact_mask,
+                det.rx,
+                det.ry,
+                cfg.large_motion_recovery_context_px,
+            )
+            if artifact_fraction > cfg.large_motion_recovery_max_artifact_fraction:
+                continue
+            seeds.append(det)
+        filtered_counts.append(len(seeds))
+        seed_frames.append(seeds)
+
+    if sum(filtered_counts) < cfg.min_observations:
+        return [], effective_threshold, raw_counts, filtered_counts
+
+    recovered_raw = link_tracklets(seed_frames, [img.time for img in images], recovery_cfg)
+    recovered_raw.sort(key=lambda t: t.score, reverse=True)
+    accepted: List[Tracklet] = []
+    used_recovery_ids: set[int] = set()
+    for track in recovered_raw:
+        if not is_reliable_large_motion_track(track, cfg):
+            continue
+        ids = {det.id for det in track.detections}
+        if ids & used_recovery_ids:
+            continue
+        if any(similar_tracks(track, other) for other in existing):
+            continue
+        if any(similar_tracks(track, other) for other in accepted):
+            continue
+        if any(recovery_tracks_conflict(track, other, cfg) for other in accepted):
+            continue
+        track.notes.append("large_motion_recovered")
+        track.score += 15.0
+        accepted.append(track)
+        used_recovery_ids.update(ids)
+        if len(accepted) >= cfg.large_motion_recovery_max_additions:
+            break
+    return accepted, effective_threshold, raw_counts, filtered_counts
+
+
+def apply_motion_direction_consensus(tracklets: Sequence[Tracklet], cfg: Config) -> Optional[Tuple[float, int, float]]:
+    """Reject direction outliers only when a strong image-set motion direction exists."""
+    if not cfg.direction_consensus:
+        return None
+    candidates = [
+        t
+        for t in tracklets
+        if t.reportable
+        and not t.is_known
+        and t.track_span_px >= cfg.direction_min_span_px
+        and math.isfinite(t.motion_angle_deg)
+    ]
+    if len(candidates) < cfg.direction_min_tracks:
+        return None
+
+    weights = [max(1.0, min(t.track_span_px, 15.0)) / max(1.0, 1.0 + 0.25 * t.fit_rms_px) for t in candidates]
+    total_weight = sum(weights)
+    best_cluster: List[Tuple[Tracklet, float]] = []
+    best_weight = 0.0
+    for center in candidates:
+        cluster = [
+            (track, weight)
+            for track, weight in zip(candidates, weights)
+            if angle_delta_deg(track.motion_angle_deg, center.motion_angle_deg) <= cfg.direction_tolerance_deg
+        ]
+        cluster_weight = sum(weight for _, weight in cluster)
+        if cluster_weight > best_weight:
+            best_weight = cluster_weight
+            best_cluster = cluster
+
+    if len(best_cluster) < cfg.direction_min_tracks:
+        return None
+    fraction = best_weight / max(total_weight, 1e-9)
+    if fraction < cfg.direction_cluster_fraction:
+        return None
+
+    consensus_angle = circular_mean_deg([track.motion_angle_deg for track, _ in best_cluster], [weight for _, weight in best_cluster])
+    for track in candidates:
+        delta = angle_delta_deg(track.motion_angle_deg, consensus_angle)
+        if delta > cfg.direction_tolerance_deg:
+            if is_reliable_large_motion_track(track, cfg):
+                track.notes.append(f"large_motion_direction_exception:{delta:.1f}deg")
+                track.score += 20.0
+            else:
+                track.notes.append(f"direction_outlier:{delta:.1f}deg")
+                track.reportable = False
+                track.score -= 35.0 + 0.4 * delta
+        else:
+            track.notes.append(f"direction_consistent:{delta:.1f}deg")
+            track.score += 10.0 * (1.0 - delta / max(cfg.direction_tolerance_deg, 1e-6))
+    return consensus_angle, len(best_cluster), fraction
 
 
 def similar_tracks(a: Tracklet, b: Tracklet) -> bool:
@@ -1240,7 +1728,13 @@ def write_candidates_csv(dataset_name: str, images: Sequence[FitsImage], trackle
                 "score",
                 "fit_rms_px",
                 "speed_px_hr",
+                "mean_snr",
+                "min_snr",
+                "track_span_px",
+                "motion_angle_deg",
                 "mag_span",
+                "median_radius_px",
+                "median_positive_pixels",
                 "notes",
                 "frame",
                 "fits_file",
@@ -1252,6 +1746,12 @@ def write_candidates_csv(dataset_name: str, images: Sequence[FitsImage], trackle
                 "ra_deg",
                 "dec_deg",
                 "snr",
+                "radius_px",
+                "roundness",
+                "core_fraction",
+                "positive_pixels",
+                "sharpness",
+                "local_noise_ratio",
                 "mag",
                 "mag_source",
             ]
@@ -1268,7 +1768,13 @@ def write_candidates_csv(dataset_name: str, images: Sequence[FitsImage], trackle
                         f"{track.score:.3f}",
                         f"{track.fit_rms_px:.3f}",
                         f"{track.speed_px_hr:.3f}",
+                        f"{track.mean_snr:.3f}",
+                        f"{track.min_snr:.3f}",
+                        f"{track.track_span_px:.3f}",
+                        f"{track.motion_angle_deg:.2f}",
                         f"{track.mag_span:.3f}",
+                        f"{track.median_radius_px:.3f}",
+                        f"{track.median_positive_pixels:.1f}",
                         ";".join(track.notes),
                         det.frame + 1,
                         images[det.frame].path.name,
@@ -1280,6 +1786,12 @@ def write_candidates_csv(dataset_name: str, images: Sequence[FitsImage], trackle
                         f"{det.ra:.8f}",
                         f"{det.dec:.8f}",
                         f"{det.snr:.2f}",
+                        f"{det.radius:.3f}",
+                        f"{det.roundness:.3f}",
+                        f"{det.core_fraction:.3f}",
+                        det.positive_pixels,
+                        f"{det.sharpness:.2f}",
+                        f"{det.local_noise_ratio:.2f}",
                         "" if mag is None else f"{mag:.2f}",
                         mag_source,
                     ]
@@ -1913,6 +2425,23 @@ def process_dataset(dataset_dir: Path, cfg: Config, designation_start: int = 1) 
 
     tracklets = link_tracklets(detections_by_frame, [img.time for img in images], cfg)
     force_missing_measurements(tracklets, images, aligned, median_image, artifact_mask, cfg)
+    recovered, recovery_threshold, recovery_raw_counts, recovery_seed_counts = recover_large_motion_tracklets(
+        images,
+        aligned,
+        median_image,
+        artifact_mask,
+        tracklets,
+        cfg,
+    )
+    if recovered:
+        tracklets.extend(recovered)
+        raw_text = ",".join(str(v) for v in recovery_raw_counts)
+        seed_text = ",".join(str(v) for v in recovery_seed_counts)
+        threshold_text = f"{recovery_threshold:.2f}" if recovery_threshold is not None else "n/a"
+        print(
+            f"  large-motion recovery: added {len(recovered)} tracklets "
+            f"(threshold {threshold_text}, seeds {seed_text}, raw {raw_text})"
+        )
     tracklets.sort(key=lambda t: t.score, reverse=True)
     print(f"  linked tracklets: {len(tracklets)}")
 
@@ -1923,6 +2452,11 @@ def process_dataset(dataset_dir: Path, cfg: Config, designation_start: int = 1) 
     else:
         print(f"  known lookup: {len(known)} objects")
     mark_known_tracklets(tracklets, known, cfg)
+    direction_info = apply_motion_direction_consensus(tracklets, cfg)
+    if direction_info:
+        angle, count, fraction = direction_info
+        print(f"  motion direction consensus: {angle:.1f} deg ({count} tracks, {fraction:.0%} weighted)")
+        tracklets.sort(key=lambda t: t.score, reverse=True)
     next_designation = assign_designations(tracklets, cfg.prefix, designation_start)
 
     # Write products.
@@ -2161,6 +2695,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-threshold", type=float, default=8.5, help="Residual SNR threshold; lower is more sensitive and noisier")
     parser.add_argument("--max-sources-per-frame", type=int, default=9000)
     parser.add_argument("--residual-source-limit", type=int, default=250, help="Raise threshold automatically until each frame is at or below this many residual sources")
+    parser.add_argument("--no-local-background", action="store_true", help="Disable tile-wise background/noise modelling")
+    parser.add_argument("--background-tile-px", type=int, default=128, help="Tile size for local background radiation/noise modelling")
+    parser.add_argument("--high-noise-ratio", type=float, default=4.0, help="Reject detections in local noise above this multiple of global residual noise")
+    parser.add_argument("--no-streak-mask", action="store_true", help="Disable bright elongated spacecraft/satellite streak masking")
+    parser.add_argument("--streak-sigma", type=float, default=7.5, help="Residual SNR used to identify bright elongated streak artifacts")
+    parser.add_argument("--max-core-fraction", type=float, default=0.78, help="Reject compact radiation spikes with too much flux in the central pixel")
+    parser.add_argument("--spacecraft-speed-px-hr", type=float, default=300.0, help="Track-level speed threshold for spacecraft/satellite-like fast movers")
+    parser.add_argument("--min-track-span-px", type=float, default=2.5, help="Reject tracks whose total motion span is smaller than this")
+    parser.add_argument("--min-median-radius-px", type=float, default=0.9, help="Reject tracks whose median PSF radius is too compact")
+    parser.add_argument("--large-motion-span-px", type=float, default=35.0, help="Protect reliable large-span movers above this total image motion")
+    parser.add_argument("--large-motion-min-snr", type=float, default=7.0, help="Minimum per-frame SNR for large-motion direction-outlier protection")
+    parser.add_argument("--large-motion-min-positive-pixels", type=int, default=15, help="Minimum median positive-pixel support for large-motion protection")
+    parser.add_argument("--no-large-motion-recovery", action="store_true", help="Disable low-threshold recovery pass for reliable large-motion candidates")
+    parser.add_argument("--large-motion-recovery-threshold", type=float, default=7.0, help="Residual SNR threshold for the large-motion recovery pass")
+    parser.add_argument("--large-motion-recovery-source-limit", type=int, default=120, help="Raise recovery threshold until each frame has at most this many sources")
+    parser.add_argument("--no-direction-consensus", action="store_true", help="Disable image-set dominant motion direction filtering")
+    parser.add_argument("--direction-min-tracks", type=int, default=5, help="Minimum reportable candidates needed before dominant direction filtering can activate")
+    parser.add_argument("--direction-tolerance-deg", type=float, default=35.0, help="Maximum angular deviation from the dominant image-set motion direction")
     parser.add_argument("--known", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--orbit-backend", choices=["auto", "web", "local", "observed", "none"], default="auto", help="Orbit product source; auto tries Project Pluto online Find_Orb then local fo64")
     parser.add_argument("--find-orb-dir", default=None, help="Folder containing Project Pluto fo64.exe and Find_Orb support files")
@@ -2188,6 +2740,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         source_threshold=args.source_threshold,
         max_sources_per_frame=args.max_sources_per_frame,
         residual_source_limit=args.residual_source_limit,
+        local_background=not args.no_local_background,
+        background_tile_px=args.background_tile_px,
+        high_noise_ratio=args.high_noise_ratio,
+        streak_mask=not args.no_streak_mask,
+        streak_sigma=args.streak_sigma,
+        max_core_fraction=args.max_core_fraction,
+        spacecraft_speed_px_hr=args.spacecraft_speed_px_hr,
+        min_track_span_px=args.min_track_span_px,
+        min_median_radius_px=args.min_median_radius_px,
+        large_motion_span_px=args.large_motion_span_px,
+        large_motion_min_snr=args.large_motion_min_snr,
+        large_motion_min_positive_pixels=args.large_motion_min_positive_pixels,
+        large_motion_recovery=not args.no_large_motion_recovery,
+        large_motion_recovery_threshold=args.large_motion_recovery_threshold,
+        large_motion_recovery_source_limit=args.large_motion_recovery_source_limit,
+        direction_consensus=not args.no_direction_consensus,
+        direction_min_tracks=args.direction_min_tracks,
+        direction_tolerance_deg=args.direction_tolerance_deg,
         known_mode=args.known,
         orbit_backend=args.orbit_backend,
         find_orb_dir=Path(args.find_orb_dir).resolve() if args.find_orb_dir else None,
