@@ -6,6 +6,7 @@ training_data/extracted/
 training_data/image_sets/
 training_data/finder_outputs/
 training_data/prepared/
+training_data/recovered*/
 trained_models/
 docx_render*/
 find_orb_test/
