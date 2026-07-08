@@ -69,6 +69,37 @@ python .\iasc_asteroid_finder.py --root .\datasets --no-direction-consensus
 python .\iasc_asteroid_finder.py --root .\datasets --no-streak-mask
 ```
 
+## Historical Training Pipeline
+
+`iasc_training_pipeline.py` builds a supervised second-stage classifier from historical IASC team submissions and official verification files. It keeps the existing astrometric detector as the first stage, then trains a lightweight numpy model to keep official-like targets and suppress noisy team-only candidates.
+
+Expected historical data layout after extraction:
+
+```text
+training_data/
+  raw/                 # downloaded archive, not committed
+  extracted/           # date folders with 图集 and 目标
+  image_sets/          # extracted formal FITS image sets
+  prepared/            # generated label/example CSV files
+  finder_outputs/      # generated detector output
+```
+
+Typical run:
+
+```powershell
+python -m pip install -r requirements.txt
+python .\iasc_training_pipeline.py --archive ".\training_data\raw\IASC 信息.zip" --prepare-only
+python .\iasc_training_pipeline.py --train-only --run-finder --include-unmatched-negatives
+```
+
+Outputs:
+
+- `training_data/prepared/target_labels.csv` - team and official target IDs parsed from reports.
+- `training_data/prepared/target_observations.csv` - MPC observation lines parsed from reports.
+- `training_data/prepared/tracklet_training_examples.csv` - finder candidates matched to historical labels and split into train/val/test.
+- `trained_models/iasc_tracklet_classifier.json` - trained classifier.
+- `trained_models/iasc_tracklet_classifier_evaluation.csv` - train/validation/test precision and recall.
+
 ## License
 
 This project is licensed under the Apache License 2.0. See `LICENSE`.

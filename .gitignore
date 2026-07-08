@@ -1,6 +1,12 @@
 # FITS datasets and generated outputs
 datasets/
 IASC_Auto_Results*/
+training_data/raw/
+training_data/extracted/
+training_data/image_sets/
+training_data/finder_outputs/
+training_data/prepared/
+trained_models/
 docx_render*/
 find_orb_test/
 
