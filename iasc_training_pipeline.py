@@ -108,6 +108,7 @@ def normalize_dataset_name(text: str) -> str:
 
 
 def safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    validate_zip_file(zip_path)
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf:
         for member in zf.infolist():
@@ -115,6 +116,25 @@ def safe_extract_zip(zip_path: Path, dest: Path) -> None:
             if not str(target).startswith(str(dest.resolve())):
                 raise RuntimeError(f"Unsafe zip member path: {member.filename}")
         zf.extractall(dest)
+
+
+def validate_zip_file(zip_path: Path) -> None:
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Archive not found: {zip_path}")
+    with zip_path.open("rb") as f:
+        head = f.read(4)
+        f.seek(0, 2)
+        size = f.tell()
+        tail_size = min(size, 65557)
+        f.seek(max(0, size - tail_size))
+        tail = f.read(tail_size)
+    if head != b"PK\x03\x04":
+        raise RuntimeError(f"{zip_path} does not start with a ZIP local-file header.")
+    if b"PK\x05\x06" not in tail and b"PK\x06\x06" not in tail:
+        raise RuntimeError(
+            f"{zip_path} looks truncated: ZIP end-of-central-directory record was not found. "
+            "Please re-download or re-export the archive, then replace the file in training_data/raw/."
+        )
 
 
 def read_pdf_text(path: Path) -> str:
